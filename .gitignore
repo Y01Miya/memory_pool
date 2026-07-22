@@ -1,0 +1,5 @@
+*.o
+queue_test
+*.log
+.vscode/
+.idea/
