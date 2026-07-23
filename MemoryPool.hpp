@@ -1,19 +1,21 @@
 #pragma once
 #include <vector>
 #include <mutex>
+#include <condition_variable>
 #include <iostream>
+#include <chrono>  // 🆕 引入时间库
 
 class MemoryPool {
 private:
-    size_t total_blocks;          // 总块数
-    size_t block_size;            // 每块大小（字节）
-    std::vector<char> pool;       // 模拟显存的连续内存
-    std::vector<bool> is_free;    // true=空闲，false=已分配
-    mutable std::mutex mtx;       // 保证线程安全
-    size_t allocated_count = 0;   // 当前已分配块数
+    size_t total_blocks;
+    size_t block_size;
+    std::vector<char> pool;
+    std::vector<bool> is_free;
+    mutable std::mutex mtx;
+    std::condition_variable cv;
+    size_t allocated_count = 0;
 
 public:
-    // 构造函数：总块数，每块大小（默认64字节，模拟一个Block）
     MemoryPool(size_t blocks = 1024, size_t size = 64) 
         : total_blocks(blocks), block_size(size) {
         pool.resize(blocks * size);
@@ -22,7 +24,7 @@ public:
                   << ", 每块大小: " << size << " 字节" << std::endl;
     }
 
-    // 分配一块：返回块索引（-1 表示分配失败，即显存已满）
+    // 1. 非阻塞分配（保留测试）
     int allocate() {
         std::lock_guard<std::mutex> lock(mtx);
         for (size_t i = 0; i < total_blocks; ++i) {
@@ -32,21 +34,69 @@ public:
                 return static_cast<int>(i);
             }
         }
-        return -1; // 无空闲块（模拟OOM：Out Of Memory）
+        return -1;
     }
 
-    // 释放一块：传入块索引
+    // 2. 无限等待（之前写的，保留）
+    std::vector<int> allocate_blocks_wait(int n) {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [this, n] {
+            size_t free_count = 0;
+            for (bool free : is_free) if (free) free_count++;
+            return free_count >= static_cast<size_t>(n);
+        });
+        std::vector<int> indices;
+        for (size_t i = 0; i < total_blocks && indices.size() < static_cast<size_t>(n); ++i) {
+            if (is_free[i]) {
+                is_free[i] = false;
+                allocated_count++;
+                indices.push_back(static_cast<int>(i));
+            }
+        }
+        return indices;
+    }
+
+    // 🆕 3. 超时等待（新增核心方法）
+    // 返回值：pair<是否超时, 分配的块索引列表>
+    std::pair<bool, std::vector<int>> allocate_blocks_wait_timeout(int n, int timeout_ms) {
+        std::unique_lock<std::mutex> lock(mtx);
+        
+        // 等待条件：空闲块数 >= n，或超时
+        bool success = cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this, n] {
+            size_t free_count = 0;
+            for (bool free : is_free) if (free) free_count++;
+            return free_count >= static_cast<size_t>(n);
+        });
+
+        if (!success) {
+            // 超时了，一块都不分配
+            return {false, {}};
+        }
+
+        // 成功获取到资源，执行分配
+        std::vector<int> indices;
+        for (size_t i = 0; i < total_blocks && indices.size() < static_cast<size_t>(n); ++i) {
+            if (is_free[i]) {
+                is_free[i] = false;
+                allocated_count++;
+                indices.push_back(static_cast<int>(i));
+            }
+        }
+        return {true, indices};
+    }
+
     void deallocate(int index) {
         if (index < 0 || index >= static_cast<int>(total_blocks)) return;
-        std::lock_guard<std::mutex> lock(mtx);
-        if (!is_free[index]) {
-            is_free[index] = true;
-            allocated_count--;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!is_free[index]) {
+                is_free[index] = true;
+                allocated_count--;
+            }
         }
+        cv.notify_one();
     }
 
-    // 获取当前碎片率（模拟显存碎片）
-    // 算法：扫描空闲块，计算连续空闲段数量 / 总空闲块数
     double get_fragmentation() const {
         std::lock_guard<std::mutex> lock(mtx);
         size_t free_count = total_blocks - allocated_count;
@@ -62,17 +112,14 @@ public:
                 in_segment = false;
             }
         }
-        // 碎片率 = (连续段数 - 1) / 总空闲块数，值越高碎片越严重
         return static_cast<double>(segments - 1) / free_count;
     }
 
-    // 获取当前占用率
     double get_usage() const {
         std::lock_guard<std::mutex> lock(mtx);
         return static_cast<double>(allocated_count) / total_blocks;
     }
 
-    // 获取空闲块数量
     size_t get_free_count() const {
         std::lock_guard<std::mutex> lock(mtx);
         return total_blocks - allocated_count;

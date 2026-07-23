@@ -8,20 +8,19 @@
 #include "MemoryPool.hpp"
 
 int main() {
-    // 【极限压测】显存缩到 32 块，消费者翻倍到 8 个
-    MemoryPool pool(32, 64); 
+    MemoryPool pool(32, 64);
     ThreadSafeQueue<int> task_queue;
     
     std::atomic<int> processed_count{0};
-    std::atomic<int> oom_count{0};
+    std::atomic<int> timeout_count{0};  // 记录超时次数
     
     const int PRODUCER_NUM = 8;
-    const int CONSUMER_NUM = 8;   // 从 4 改成 8
+    const int CONSUMER_NUM = 8;   
     const int TASKS_PER_PRODUCER = 500;
 
     std::vector<std::thread> consumers;
     for (int i = 0; i < CONSUMER_NUM; ++i) {
-        consumers.emplace_back([&task_queue, &pool, &processed_count, &oom_count]() {
+        consumers.emplace_back([&task_queue, &pool, &processed_count, &timeout_count, i]() {
             std::random_device rd;
             std::mt19937 gen(rd());
             std::uniform_int_distribution<> block_req(1, 15);
@@ -29,22 +28,27 @@ int main() {
             while (auto task_id = task_queue.pop()) {
                 int need_blocks = block_req(gen);
                 std::vector<int> allocated_indices;
-                
-                bool success = true;
-                for (int b = 0; b < need_blocks; ++b) {
-                    int idx = pool.allocate();
-                    if (idx == -1) {
-                        success = false;
-                        oom_count++;
-                        for (int idx2 : allocated_indices) {
-                            pool.deallocate(idx2);
-                        }
-                        break;
+                bool allocated = false;
+
+                // 前 4 个消费者使用“无限等待”，后 4 个使用“超时等待”
+                if (i < 4) {
+                    // 无限等待
+                    allocated_indices = pool.allocate_blocks_wait(need_blocks);
+                    allocated = true;
+                } else {
+                    // 超时等待：最多等 100 毫秒
+                    auto [success, indices] = pool.allocate_blocks_wait_timeout(need_blocks, 100);
+                    if (success) {
+                        allocated_indices = std::move(indices);
+                        allocated = true;
+                    } else {
+                        timeout_count++;
+                        // 超时了，跳过该任务（模拟请求被丢弃或重试）
+                        continue;
                     }
-                    allocated_indices.push_back(idx);
                 }
 
-                if (success) {
+                if (allocated) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(20 + (*task_id % 30)));
                     for (int idx : allocated_indices) {
                         pool.deallocate(idx);
@@ -52,8 +56,9 @@ int main() {
                     processed_count++;
                 }
 
-                if (processed_count % 50 == 0 && processed_count > 0) {
+                if (processed_count % 200 == 0 && processed_count > 0) {
                     std::cout << "📊 [状态] 已处理: " << processed_count.load() 
+                              << " | 超时计数: " << timeout_count.load()
                               << " | 占用率: " << pool.get_usage() * 100 << "%"
                               << " | 碎片率: " << pool.get_fragmentation() * 100 << "%"
                               << std::endl;
@@ -83,7 +88,7 @@ int main() {
 
     std::cout << "\n========== 模拟结束 ==========" << std::endl;
     std::cout << "✅ 成功处理任务数: " << processed_count.load() << std::endl;
-    std::cout << "💥 显存不足（OOM）次数: " << oom_count.load() << std::endl;
+    std::cout << "⏱️  超时失败次数: " << timeout_count.load() << std::endl;
     std::cout << "📈 最终显存占用率: " << pool.get_usage() * 100 << "%" << std::endl;
     std::cout << "📉 最终碎片率: " << pool.get_fragmentation() * 100 << "%" << std::endl;
     std::cout << "===============================" << std::endl;
